@@ -26,6 +26,20 @@ import {
   taskIdSchema,
   waitSchema,
 } from "./tool-parameters.js";
+import { createHerdrActivityPublisher } from "./activity.js";
+
+export {
+  HERDR_ACTIVITY_EVENT,
+  HERDR_ACTIVITY_SNAPSHOT_EVENT,
+  HERDR_ACTIVITY_SNAPSHOT_REQUEST_EVENT,
+  HERDR_ACTIVITY_SOURCE,
+  MAX_HERDR_ACTIVITY_FIELD_LENGTH,
+  createHerdrActivityPublisher,
+  type HerdrActivityEvents,
+  type HerdrActivitySnapshot,
+  type HerdrActivitySnapshotActivity,
+  type HerdrActivityUpdate,
+} from "./activity.js";
 
 const completionMessageType = "pi-background-process-completion";
 const statusWidgetKey = "pi-background-processes";
@@ -56,7 +70,9 @@ function textResult(text: string, details: unknown) {
 export function registerBackgroundProcesses(pi: ExtensionAPI, operations: BashOperations): void {
   let context: ExtensionContext | undefined;
   let ui: ExtensionContext["ui"] | undefined;
+  const activityPublisher = createHerdrActivityPublisher(pi.events);
   let registry!: BackgroundTaskRegistry;
+  const publishActivity = () => activityPublisher.publish(registry.list());
   const updateStatusWidget = () => {
     if (!ui) return;
     const line = activeTaskLine(registry.list());
@@ -86,7 +102,10 @@ export function registerBackgroundProcesses(pi: ExtensionAPI, operations: BashOp
     operations,
     isParentIdle: () => context?.isIdle() ?? true,
     deliverCompletion,
-    onTasksChanged: updateStatusWidget,
+    onTasksChanged() {
+      publishActivity();
+      updateStatusWidget();
+    },
   });
 
   pi.registerTool({
@@ -189,10 +208,19 @@ export function registerBackgroundProcesses(pi: ExtensionAPI, operations: BashOp
     },
   });
 
+  pi.on("session_start", (_event, ctx) => {
+    context = ctx;
+    ui = ctx.ui;
+    // Process state is intentionally in memory. Re-publishing the empty
+    // snapshot clears activity left by an extension reload or recovery.
+    activityPublisher.clear();
+  });
+
   pi.on("agent_settled", () => registry.flushCompletions());
 
   pi.on("session_shutdown", async () => {
     await registry.shutdown();
+    activityPublisher.clear();
   });
 }
 

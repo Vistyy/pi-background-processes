@@ -1,6 +1,6 @@
 {
   "name": "@vistyy/pi-background-processes",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Long-running background Bash tools for Pi.",
   "type": "module",
   "license": "MIT",

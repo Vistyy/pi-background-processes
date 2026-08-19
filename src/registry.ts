@@ -341,10 +341,10 @@ export class BackgroundTaskRegistry {
       task.status = nextStatus!;
       task.error = nextError;
       task.completedAt = Date.now();
-      this.notifyTasksChanged();
       task.resolveCompletion(task);
       this.notifyIfEligible(task);
       this.prune();
+      this.notifyTasksChanged();
     }
   }
 

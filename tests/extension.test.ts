@@ -47,7 +47,20 @@ function setup() {
   const commands = new Map<string, any>();
   const handlers = new Map<string, (...args: any[]) => unknown>();
   const sentMessages: Array<{ message: any; options: any }> = [];
+  const eventHandlers = new Map<string, Set<(data: unknown) => void>>();
+  const events = {
+    emit: vi.fn((channel: string, data: unknown) => {
+      for (const handler of eventHandlers.get(channel) ?? []) handler(data);
+    }),
+    on: vi.fn((channel: string, handler: (data: unknown) => void) => {
+      const handlersForChannel = eventHandlers.get(channel) ?? new Set<(data: unknown) => void>();
+      handlersForChannel.add(handler);
+      eventHandlers.set(channel, handlersForChannel);
+      return () => handlersForChannel.delete(handler);
+    }),
+  };
   const api = {
+    events,
     registerTool: vi.fn((tool: any) => tools.set(tool.name, tool)),
     registerCommand: vi.fn((name: string, command: any) => commands.set(name, command)),
     on: vi.fn((event: string, handler: (...args: any[]) => unknown) => handlers.set(event, handler)),
@@ -55,7 +68,7 @@ function setup() {
   } as unknown as ExtensionAPI;
   const operations = new FakeOperations();
   registerBackgroundProcesses(api, operations);
-  return { api, commands, handlers, operations, sentMessages, tools };
+  return { api, commands, events, handlers, operations, sentMessages, tools };
 }
 
 function context(cwd: string, idle = true) {
@@ -90,7 +103,7 @@ describe("background process extension", () => {
 
     expect([...tools.keys()]).toEqual(["bg_run", "bg_wait", "bg_status", "bg_logs", "bg_kill"]);
     expect([...commands.keys()]).toEqual(["ps"]);
-    expect([...handlers.keys()]).toEqual(["agent_settled", "session_shutdown"]);
+    expect([...handlers.keys()]).toEqual(["session_start", "agent_settled", "session_shutdown"]);
     expect(tools.get("bg_run").promptGuidelines).toContain(
       "Use bash for ordinary commands, including slow commands that should finish in the current turn.",
     );
@@ -120,6 +133,90 @@ describe("background process extension", () => {
     await nextTurn();
 
     expect(ui.setWidget).toHaveBeenLastCalledWith("pi-background-processes", undefined);
+  });
+
+  test("publishes sequenced process updates and authoritative snapshots", async () => {
+    const root = await mkdtemp(join(tmpdir(), "pi-bg-extension-"));
+    temporaryDirectories.push(root);
+    const { events, handlers, operations, tools } = setup();
+    const { ctx } = context(root);
+
+    await handlers.get("session_start")?.({}, ctx);
+    expect(events.emit).toHaveBeenLastCalledWith("herdr:activity_snapshot", {
+      source: "pi-background-processes",
+      activities: [],
+      seq: expect.any(Number),
+    });
+
+    await execute(tools.get("bg_run"), { name: "Server", command: "serve" }, ctx);
+    expect(events.emit).toHaveBeenLastCalledWith("herdr:activity", {
+      source: "pi-background-processes",
+      workKey: "bg-001",
+      active: true,
+      message: "Server",
+      seq: expect.any(Number),
+    });
+
+    events.emit("herdr:activity_snapshot_request", { source: "pi-background-processes" });
+    expect(events.emit).toHaveBeenLastCalledWith("herdr:activity_snapshot", {
+      source: "pi-background-processes",
+      activities: [{ workKey: "bg-001", message: "Server" }],
+      seq: expect.any(Number),
+    });
+
+    operations.complete(0);
+    await nextTurn();
+    expect(events.emit).toHaveBeenLastCalledWith("herdr:activity", {
+      source: "pi-background-processes",
+      workKey: "bg-001",
+      active: false,
+      seq: expect.any(Number),
+    });
+    events.emit("herdr:activity_snapshot_request", { source: "pi-background-processes" });
+    expect(events.emit).toHaveBeenLastCalledWith("herdr:activity_snapshot", {
+      source: "pi-background-processes",
+      activities: [],
+      seq: expect.any(Number),
+    });
+    const activityCalls = (events.emit as ReturnType<typeof vi.fn>).mock.calls
+      .filter(([channel]) => channel === "herdr:activity" || channel === "herdr:activity_snapshot");
+    const sequences = activityCalls.map(([, update]) => (update as { seq: number }).seq);
+    expect(sequences).toEqual([...sequences].sort((a, b) => a - b));
+    expect(new Set(sequences).size).toBe(sequences.length);
+    const reports = (events.emit as ReturnType<typeof vi.fn>).mock.calls.length;
+    await nextTurn();
+    expect((events.emit as ReturnType<typeof vi.fn>).mock.calls).toHaveLength(reports);
+
+    await handlers.get("session_start")?.({}, ctx);
+    expect(events.emit).toHaveBeenLastCalledWith("herdr:activity_snapshot", {
+      source: "pi-background-processes",
+      activities: [],
+      seq: expect.any(Number),
+    });
+  });
+
+  test("bounds activity fields and ignores snapshot requests for another source", async () => {
+    const root = await mkdtemp(join(tmpdir(), "pi-bg-extension-"));
+    temporaryDirectories.push(root);
+    const { events, operations, tools } = setup();
+    const { ctx } = context(root);
+    const name = "A".repeat(100);
+
+    await execute(tools.get("bg_run"), { name, command: "serve" }, ctx);
+    const activeUpdate = (events.emit as ReturnType<typeof vi.fn>).mock.calls
+      .filter(([channel]) => channel === "herdr:activity").at(-1)?.[1] as { message: string };
+    expect(activeUpdate.message).toHaveLength(80);
+
+    const beforeOtherSourceRequest = (events.emit as ReturnType<typeof vi.fn>).mock.calls.length;
+    events.emit("herdr:activity_snapshot_request", { source: "other-extension" });
+    expect((events.emit as ReturnType<typeof vi.fn>).mock.calls).toHaveLength(beforeOtherSourceRequest + 1);
+
+    events.emit("herdr:activity_snapshot_request", { source: "pi-background-processes" });
+    const snapshot = (events.emit as ReturnType<typeof vi.fn>).mock.calls.at(-1)?.[1] as {
+      activities: Array<{ message: string }>;
+    };
+    expect(snapshot.activities[0]?.message).toHaveLength(80);
+    operations.complete(0);
   });
 
   test("an unclaimed completion queues a follow-up and triggers a turn", async () => {
