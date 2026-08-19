@@ -7,7 +7,7 @@ This Pi extension runs commands that are explicitly documented as long-running w
 Install a released version from GitHub:
 
 ```sh
-pi install git:github.com/Vistyy/pi-background-processes@v0.1.1
+pi install git:github.com/Vistyy/pi-background-processes@v0.1.2
 ```
 
 Restart Pi after installation.
@@ -42,40 +42,6 @@ Commands still run with the user's operating-system permissions and can modify t
 The extension does not provide a PTY, standard-input forwarding, readiness detection, persistence across sessions, or strict containment of descendants that deliberately escape their process group.
 An escaped descendant that keeps the output pipe open can keep `bg_wait` waiting.
 `bg_kill` returns an error if cancellation does not settle within five seconds, while the task remains inspectable and can still report its eventual terminal state.
-
-## Herdr activity integration
-
-The extension publishes process activity on the Pi event bus.
-
-A lifecycle update uses `herdr:activity` with `{ source, workKey, active, message?, seq }`.
-
-`source` is always `pi-background-processes`.
-
-`workKey` is the task ID without a source prefix.
-
-`message` is the task name.
-
-The source, work key, and message are each limited to 80 characters.
-
-`starting` and `running` tasks publish active updates.
-
-Terminal tasks publish inactive updates.
-
-The `seq` value is strictly increasing for this source across lifecycle updates and snapshots.
-
-A snapshot request uses `herdr:activity_snapshot_request`.
-
-The extension synchronously responds on `herdr:activity_snapshot` with `{ source, activities, seq }`.
-
-Snapshot activities contain only `starting` and `running` tasks as `{ workKey, message? }`.
-
-The snapshot is authoritative for this source.
-
-The extension publishes an empty snapshot at session start and shutdown to clear non-durable activity after reload or recovery.
-
-The event consumer must ignore stale sequence values and reconcile only this source's work keys.
-
-The integration is best effort and does not affect process execution when no Herdr adapter is installed.
 
 ## Development
 
