@@ -7,7 +7,7 @@ This Pi extension runs commands that are explicitly documented as long-running w
 Install a released version from GitHub:
 
 ```sh
-pi install git:github.com/Vistyy/pi-background-processes@v0.2.0
+pi install git:github.com/Vistyy/pi-background-processes@v0.2.1
 ```
 
 Restart Pi after installation.
@@ -22,8 +22,8 @@ Restart Pi after installation.
 - `bg_logs` reads bounded captured output.
 - `bg_kill` stops one task.
 
-While tasks run, one line above the input shows their IDs and short names.
-Use `/ps` to list more task details from the Pi interface.
+While tasks run, one concise line above the input shows their short names.
+Use `/ps` to list IDs, statuses, durations, and other task details.
 
 Each `bg_run` call creates one fixed batch.
 The extension queues one session message and wakes Pi after every task in that batch settles.

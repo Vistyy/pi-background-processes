@@ -36,11 +36,11 @@ export function activeTaskLine(tasks: readonly TaskView[]): string | undefined {
 
   const visible = active
     .slice(0, STATUS_TASK_LIMIT)
-    .map((task) => `${task.id} ${JSON.stringify(compactTaskName(task.name))}`)
+    .map((task) => compactTaskName(task.name))
     .join(", ");
   const remaining = active.length - STATUS_TASK_LIMIT;
-  const more = remaining > 0 ? `, +${remaining} more` : "";
-  return `Background: ${active.length} running - ${visible}${more} - /ps for details`;
+  const more = remaining > 0 ? `, +${remaining}` : "";
+  return `Processes: ${visible}${more}`;
 }
 
 export function outputText(task: TaskView, output: OutputSnapshot): string {

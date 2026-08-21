@@ -63,17 +63,16 @@ export function registerBackgroundProcesses(pi: ExtensionAPI, operations: BashOp
   };
 
   const deliverCompletion = (notice: CompletionNotice) => {
-    const summaries = notice.tasks.map((task) => [
-      `${task.id} ${task.status} ${JSON.stringify(task.name)}`,
-      task.error ? `Result: ${task.error}` : undefined,
-      task.logsAvailable
-        ? `Use bg_logs with taskId ${task.id} to inspect its captured output.`
-        : "Its retained task record and captured output have expired.",
-    ].filter(Boolean).join("\n"));
+    const summaries = notice.tasks.map((task) =>
+      `${task.id} ${JSON.stringify(task.name)}: ${task.status}${task.error ? ` - ${task.error}` : ""}`,
+    );
+    const logsHint = notice.tasks.some((task) => task.logsAvailable)
+      ? "Use bg_logs with a task ID for captured output."
+      : undefined;
     pi.sendMessage(
       {
         customType: completionMessageType,
-        content: [`Background batch ${notice.batchId} settled.`, ...summaries].join("\n\n"),
+        content: [`Background batch ${notice.batchId} settled.`, ...summaries, logsHint].filter(Boolean).join("\n"),
         display: true,
         details: notice,
       },
@@ -114,8 +113,7 @@ export function registerBackgroundProcesses(pi: ExtensionAPI, operations: BashOp
         env: sessionEnvironment(ctx),
       })));
       return textResult(
-        `Started ${batch.id}: ${batch.tasks.map((task) => `${task.id} ${JSON.stringify(task.name)}`).join(", ")}. ` +
-        "Continue independent work or finish the parent turn; the batch sends one follow-up after every task settles.",
+        `Started ${batch.id}: ${batch.tasks.map((task) => `${task.id} ${JSON.stringify(task.name)}`).join(", ")}.`,
         { batch },
       );
     },

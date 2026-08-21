@@ -105,7 +105,7 @@ describe("background process extension", () => {
       { name: "First", command: "first" },
       { name: "Second", command: "second" },
     ] }, ctx);
-    expect(launched.content[0].text).toContain("bg-batch-001");
+    expect(launched.content[0].text).toBe('Started bg-batch-001: bg-001 "First", bg-002 "Second".');
 
     operations.complete(0);
     await nextTurn();
@@ -116,6 +116,12 @@ describe("background process extension", () => {
     expect(sentMessages).toHaveLength(1);
     expect(sentMessages[0]).toMatchObject({
       message: {
+        content: [
+          "Background batch bg-batch-001 settled.",
+          'bg-001 "First": completed',
+          'bg-002 "Second": failed - Command exited with code 2.',
+          "Use bg_logs with a task ID for captured output.",
+        ].join("\n"),
         details: {
           batchId: "bg-batch-001",
           tasks: [{ id: "bg-001", status: "completed" }, { id: "bg-002", status: "failed" }],
@@ -149,7 +155,7 @@ describe("background process extension", () => {
     await execute(tools.get("bg_run"), { tasks: [{ name: "Tests", command: "test" }] }, ctx);
     expect(ui.setWidget).toHaveBeenLastCalledWith(
       "pi-background-processes",
-      [expect.stringContaining("bg-001 \"Tests\"")],
+      ["Processes: Tests"],
       { placement: "aboveEditor" },
     );
     operations.complete(0);
