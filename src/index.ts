@@ -18,13 +18,11 @@ import {
   outputText,
   taskList,
   taskSummary,
-  waitText,
 } from "./presentation.js";
 import {
   runSchema,
   statusSchema,
   taskIdSchema,
-  waitSchema,
 } from "./tool-parameters.js";
 
 const completionMessageType = "pi-background-process-completion";
@@ -65,19 +63,19 @@ export function registerBackgroundProcesses(pi: ExtensionAPI, operations: BashOp
   };
 
   const deliverCompletion = (notice: CompletionNotice) => {
+    const summaries = notice.tasks.map((task) => [
+      `${task.id} ${task.status} ${JSON.stringify(task.name)}`,
+      task.error ? `Result: ${task.error}` : undefined,
+      task.logsAvailable
+        ? `Use bg_logs with taskId ${task.id} to inspect its captured output.`
+        : "Its retained task record and captured output have expired.",
+    ].filter(Boolean).join("\n"));
     pi.sendMessage(
       {
         customType: completionMessageType,
-        content: [
-          `Background task ${notice.id} reached terminal state: ${notice.status}.`,
-          `Name: ${notice.name}`,
-          notice.error ? `Result: ${notice.error}` : undefined,
-          notice.logsAvailable
-            ? `Use bg_logs with taskId ${notice.id} to inspect its captured output.`
-            : "Its retained task record and captured output have expired.",
-        ].filter(Boolean).join("\n"),
+        content: [`Background batch ${notice.batchId} settled.`, ...summaries].join("\n\n"),
         display: true,
-        details: { taskId: notice.id, name: notice.name, status: notice.status },
+        details: notice,
       },
       { deliverAs: "followUp", triggerTurn: true },
     );
@@ -93,54 +91,33 @@ export function registerBackgroundProcesses(pi: ExtensionAPI, operations: BashOp
     name: "bg_run",
     label: "Background Run",
     description:
-      `Start a documented long-running Bash command in the current working directory and return immediately. ` +
-      `The task outlives the current turn but not the Pi session. At most ${MAX_ACTIVE_TASKS} tasks run concurrently, ` +
-      `and the most recent ${MAX_RETAINED_TASKS} terminal tasks remain inspectable. Output follows Pi Bash limits of ` +
-      `${DEFAULT_MAX_LINES} lines or ${formatSize(DEFAULT_MAX_BYTES)} and uses an ` +
-      `OS temporary file when truncated.`,
-    promptSnippet: "Start a documented long-running command without blocking the current turn",
+      `Start a fixed batch of one or more documented long-running Bash commands in the current working directory and return immediately. ` +
+      `The batch sends one completion follow-up after every task settles. Tasks outlive the current turn but not the Pi session. ` +
+      `At most ${MAX_ACTIVE_TASKS} tasks run concurrently, and the most recent ${MAX_RETAINED_TASKS} terminal tasks remain inspectable. ` +
+      `Output follows Pi Bash limits of ${DEFAULT_MAX_LINES} lines or ${formatSize(DEFAULT_MAX_BYTES)} and uses an OS temporary file when truncated.`,
+    promptSnippet: "Start one fixed batch of long-running commands and receive one completion follow-up",
     promptGuidelines: [
-      "Give each task a short name that identifies its purpose; a long description is not required.",
+      "Give each bg_run task a short name that identifies its purpose; a long description is not required.",
+      "Put commands whose results belong to one synthesis in the same bg_run call, including a batch of one task.",
       "Use bg_run instead of bash only when applicable command documentation identifies the command as long-running, or when the command must outlive the current turn.",
-      "Use bash for ordinary commands, including slow commands that should finish in the current turn.",
-      "After bg_run, continue useful independent work. Use bg_wait only when no useful independent work remains; do not sleep or poll bg_status or bg_logs.",
+      "Use bash for ordinary commands, including slow commands whose result is the next dependency.",
+      "After bg_run, continue useful independent work or finish the parent turn. Do not sleep or poll bg_status or bg_logs.",
       "Background tasks started by bg_run outlive turns, not Pi sessions, and do not support interactive input.",
     ],
     parameters: runSchema,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       context = ctx;
       ui = ctx.ui;
-      const task = registry.run({
-        name: params.name,
-        command: params.command,
+      const batch = registry.runBatch(params.tasks.map((task) => ({
+        ...task,
         cwd: ctx.cwd,
-        timeoutSeconds: params.timeoutSeconds,
         env: sessionEnvironment(ctx),
-      });
+      })));
       return textResult(
-        `Started ${task.id} ${JSON.stringify(task.name)} with status ${task.status}. ` +
-        "Continue independent work or use bg_wait when its result is the next dependency.",
-        { task },
+        `Started ${batch.id}: ${batch.tasks.map((task) => `${task.id} ${JSON.stringify(task.name)}`).join(", ")}. ` +
+        "Continue independent work or finish the parent turn; the batch sends one follow-up after every task settles.",
+        { batch },
       );
-    },
-  });
-
-  pi.registerTool({
-    name: "bg_wait",
-    label: "Background Wait",
-    description:
-      "Wait for all selected background tasks to finish. Omit taskIds or pass [] to select the tasks running when " +
-      "bg_wait is called; tasks started later are excluded and notify separately. The wait claims selected completions, " +
-      "so they do not also trigger an automatic completion turn. A wait timeout or cancellation does not stop the " +
-      "tasks. A multi-task result gives summaries; use bg_logs for each task's captured output.",
-    parameters: waitSchema,
-    async execute(_toolCallId, params, signal) {
-      const result = await registry.wait({
-        taskIds: params.taskIds,
-        timeoutSeconds: params.timeoutSeconds,
-        signal,
-      });
-      return textResult(waitText(result), result);
     },
   });
 

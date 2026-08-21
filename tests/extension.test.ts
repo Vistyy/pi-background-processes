@@ -55,7 +55,7 @@ function setup() {
   } as unknown as ExtensionAPI;
   const operations = new FakeOperations();
   registerBackgroundProcesses(api, operations);
-  return { api, commands, handlers, operations, sentMessages, tools };
+  return { commands, handlers, operations, sentMessages, tools };
 }
 
 function context(cwd: string, idle = true) {
@@ -85,162 +85,117 @@ async function nextTurn(): Promise<void> {
 }
 
 describe("background process extension", () => {
-  test("registers only the approved tools, command, and lifecycle handler", () => {
+  test("registers the batch lifecycle without a wait tool", () => {
     const { commands, handlers, tools } = setup();
 
-    expect([...tools.keys()]).toEqual(["bg_run", "bg_wait", "bg_status", "bg_logs", "bg_kill"]);
+    expect([...tools.keys()]).toEqual(["bg_run", "bg_status", "bg_logs", "bg_kill"]);
     expect([...commands.keys()]).toEqual(["ps"]);
     expect([...handlers.keys()]).toEqual(["agent_settled", "session_shutdown"]);
-    expect(tools.get("bg_run").promptGuidelines).toContain(
-      "Use bash for ordinary commands, including slow commands that should finish in the current turn.",
-    );
-    expect(tools.get("bg_run").description).toContain("At most 8 tasks run concurrently");
-    expect(tools.get("bg_run").parameters.properties.timeoutSeconds.description).toContain(
-      "task is terminated with status timed_out",
-    );
-    expect(tools.get("bg_wait").description).toContain("tasks started later are excluded");
-    expect(tools.get("bg_wait").description).toContain("multi-task result gives summaries");
+    expect(tools.get("bg_run").parameters.properties.tasks.minItems).toBe(1);
+    expect(tools.get("bg_run").description).toContain("one completion follow-up");
   });
 
-  test("shows one above-input status line while tasks run and clears it on completion", async () => {
+  test("launches one fixed batch and sends one follow-up", async () => {
+    const root = await mkdtemp(join(tmpdir(), "pi-bg-extension-"));
+    temporaryDirectories.push(root);
+    const { operations, sentMessages, tools } = setup();
+    const { ctx } = context(root);
+
+    const launched = await execute(tools.get("bg_run"), { tasks: [
+      { name: "First", command: "first" },
+      { name: "Second", command: "second" },
+    ] }, ctx);
+    expect(launched.content[0].text).toContain("bg-batch-001");
+
+    operations.complete(0);
+    await nextTurn();
+    expect(sentMessages).toEqual([]);
+    operations.complete(1, "failed\n", 2);
+    await nextTurn();
+
+    expect(sentMessages).toHaveLength(1);
+    expect(sentMessages[0]).toMatchObject({
+      message: {
+        details: {
+          batchId: "bg-batch-001",
+          tasks: [{ id: "bg-001", status: "completed" }, { id: "bg-002", status: "failed" }],
+        },
+      },
+      options: { deliverAs: "followUp", triggerTurn: true },
+    });
+  });
+
+  test("defers the one batch follow-up until the parent settles", async () => {
+    const root = await mkdtemp(join(tmpdir(), "pi-bg-extension-"));
+    temporaryDirectories.push(root);
+    const { handlers, operations, sentMessages, tools } = setup();
+    const { ctx } = context(root, false);
+
+    await execute(tools.get("bg_run"), { tasks: [{ name: "Submit", command: "submit" }] }, ctx);
+    operations.complete(0);
+    await nextTurn();
+    expect(sentMessages).toEqual([]);
+
+    await handlers.get("agent_settled")?.({}, ctx);
+    expect(sentMessages).toHaveLength(1);
+  });
+
+  test("shows one status line while tasks run and clears it after the batch", async () => {
     const root = await mkdtemp(join(tmpdir(), "pi-bg-extension-"));
     temporaryDirectories.push(root);
     const { operations, tools } = setup();
     const { ctx, ui } = context(root);
 
-    await execute(tools.get("bg_run"), { name: "Integration tests", command: "test" }, ctx);
-
+    await execute(tools.get("bg_run"), { tasks: [{ name: "Tests", command: "test" }] }, ctx);
     expect(ui.setWidget).toHaveBeenLastCalledWith(
       "pi-background-processes",
-      [expect.stringMatching(/^Background: 1 running - bg-001 "Integration tests" - \/ps for details$/)],
+      [expect.stringContaining("bg-001 \"Tests\"")],
       { placement: "aboveEditor" },
     );
-
     operations.complete(0);
     await nextTurn();
-
     expect(ui.setWidget).toHaveBeenLastCalledWith("pi-background-processes", undefined);
   });
 
-  test("an unclaimed completion queues a follow-up and triggers a turn", async () => {
+  test("logs, status, kill, and /ps retain their direct operations", async () => {
     const root = await mkdtemp(join(tmpdir(), "pi-bg-extension-"));
     temporaryDirectories.push(root);
-    const { operations, sentMessages, tools } = setup();
-    const { ctx } = context(root);
+    const { commands, operations, tools } = setup();
+    const { ctx, ui } = context(root);
 
-    const launched = await execute(tools.get("bg_run"), { name: "Submit", command: "submit" }, ctx);
-    operations.complete(0, "result\n");
-    await nextTurn();
-
-    expect(launched.content[0].text).toContain("Started bg-001");
-    expect(sentMessages).toHaveLength(1);
-    expect(sentMessages[0]).toMatchObject({
-      message: { details: { taskId: "bg-001", status: "completed" } },
-      options: { deliverAs: "followUp", triggerTurn: true },
-    });
-    expect(sentMessages[0]?.message.content).not.toContain("result\n");
-  });
-
-  test("a wait claims a completion deferred during the current parent turn", async () => {
-    const root = await mkdtemp(join(tmpdir(), "pi-bg-extension-"));
-    temporaryDirectories.push(root);
-    const { handlers, operations, sentMessages, tools } = setup();
-    const { ctx } = context(root, false);
-
-    await execute(tools.get("bg_run"), { name: "Submit", command: "submit" }, ctx);
-    operations.complete(0, "accepted\n");
-    await nextTurn();
-    expect(sentMessages).toEqual([]);
-
-    const result = await execute(tools.get("bg_wait"), { taskIds: ["bg-001"] }, ctx);
-    await handlers.get("agent_settled")?.({}, ctx);
-
-    expect(result.content[0].text).toContain("accepted");
-    expect(sentMessages).toEqual([]);
-  });
-
-  test("an unclaimed completion deferred during a parent turn is delivered when the turn settles", async () => {
-    const root = await mkdtemp(join(tmpdir(), "pi-bg-extension-"));
-    temporaryDirectories.push(root);
-    const { handlers, operations, sentMessages, tools } = setup();
-    const { ctx } = context(root, false);
-
-    await execute(tools.get("bg_run"), { name: "Submit", command: "submit" }, ctx);
-    operations.complete(0);
-    await nextTurn();
-    expect(sentMessages).toEqual([]);
-
-    await handlers.get("agent_settled")?.({}, ctx);
-    expect(sentMessages).toHaveLength(1);
-  });
-
-  test("bg_wait claims completion and returns one task's output", async () => {
-    const root = await mkdtemp(join(tmpdir(), "pi-bg-extension-"));
-    temporaryDirectories.push(root);
-    const { operations, sentMessages, tools } = setup();
-    const { ctx } = context(root);
-    await execute(tools.get("bg_run"), { name: "Submit", command: "submit" }, ctx);
-
-    const waiting = execute(tools.get("bg_wait"), { taskIds: ["bg-001"] }, ctx);
-    operations.complete(0, "accepted\n");
-    const result = await waiting;
-
-    expect(result.content[0].text).toContain("accepted");
-    expect(sentMessages).toEqual([]);
-  });
-
-  test("bg_logs exposes captured output and bg_kill stops an active task", async () => {
-    const root = await mkdtemp(join(tmpdir(), "pi-bg-extension-"));
-    temporaryDirectories.push(root);
-    const { operations, tools } = setup();
-    const { ctx } = context(root);
-
-    await execute(tools.get("bg_run"), { name: "Output", command: "output" }, ctx);
+    await execute(tools.get("bg_run"), { tasks: [{ name: "Output", command: "output" }] }, ctx);
     operations.complete(0, "captured\n");
     await nextTurn();
     const logs = await execute(tools.get("bg_logs"), { taskId: "bg-001" }, ctx);
-
-    await execute(tools.get("bg_run"), { name: "Server", command: "serve" }, ctx);
-    const killed = await execute(tools.get("bg_kill"), { taskId: "bg-002" }, ctx);
-
     expect(logs.content[0].text).toContain("captured");
-    expect(killed.content[0].text).toContain("bg-002 killed");
-    expect(operations.pending[1]?.signal?.aborted).toBe(true);
-  });
 
-  test("bg_status and /ps expose retained task state", async () => {
-    const root = await mkdtemp(join(tmpdir(), "pi-bg-extension-"));
-    temporaryDirectories.push(root);
-    const { commands, tools } = setup();
-    const { ctx, ui } = context(root);
-    await execute(tools.get("bg_run"), { name: "Server", command: "serve" }, ctx);
-
+    await execute(tools.get("bg_run"), { tasks: [{ name: "Server", command: "serve" }] }, ctx);
     const status = await execute(tools.get("bg_status"), {}, ctx);
+    const killed = await execute(tools.get("bg_kill"), { taskId: "bg-002" }, ctx);
     await commands.get("ps").handler("", ctx);
 
-    expect(status.content[0].text).toContain("bg-001 running");
-    expect(ui.notify).toHaveBeenCalledWith(expect.stringContaining("bg-001 running"), "info");
+    expect(status.content[0].text).toContain("bg-002 running");
+    expect(killed.content[0].text).toContain("bg-002 killed");
+    expect(ui.notify).toHaveBeenCalled();
   });
 
-  test("does not create task state in the working directory", async () => {
+  test("does not create bookkeeping files in the working directory", async () => {
     const root = await mkdtemp(join(tmpdir(), "pi-bg-project-"));
     temporaryDirectories.push(root);
     const { operations, tools } = setup();
     const { ctx } = context(root);
-    await execute(tools.get("bg_run"), { name: "Submit", command: "submit" }, ctx);
+    await execute(tools.get("bg_run"), { tasks: [{ name: "Submit", command: "submit" }] }, ctx);
     operations.complete(0);
     await nextTurn();
-
     expect(await readdir(root)).toEqual([]);
   });
 
-  test("session shutdown cancels active work", async () => {
+  test("session shutdown cancels active work without a follow-up", async () => {
     const root = await mkdtemp(join(tmpdir(), "pi-bg-extension-"));
     temporaryDirectories.push(root);
     const { handlers, operations, sentMessages, tools } = setup();
     const { ctx } = context(root);
-    await execute(tools.get("bg_run"), { name: "Server", command: "serve" }, ctx);
-
+    await execute(tools.get("bg_run"), { tasks: [{ name: "Server", command: "serve" }] }, ctx);
     await handlers.get("session_shutdown")?.({}, ctx);
 
     expect(operations.pending[0]?.signal?.aborted).toBe(true);

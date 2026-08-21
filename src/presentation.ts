@@ -1,6 +1,6 @@
 import { formatSize } from "@earendil-works/pi-coding-agent";
 import type { OutputSnapshot } from "./output.js";
-import type { TaskView, WaitResult } from "./registry.js";
+import type { TaskView } from "./registry.js";
 
 const STATUS_TASK_LIMIT = 3;
 
@@ -59,18 +59,4 @@ export function outputText(task: TaskView, output: OutputSnapshot): string {
   if (output.fullOutputError) notices.push(`Temporary output file error: ${output.fullOutputError}`);
   const suffix = notices.length > 0 ? `\n\n[${notices.join(" ")}]` : "";
   return `${taskSummary(task)}\n\n${body}${suffix}`;
-}
-
-export function waitText(result: WaitResult): string {
-  if (result.tasks.length === 0) return "No running background tasks were selected. Wait completed immediately.";
-  const header = result.timedOut
-    ? "Background wait timed out. Unfinished tasks continue running."
-    : "Selected background tasks reached terminal state.";
-  const summaries = result.tasks.map(taskSummary);
-  if (result.tasks.length !== 1) {
-    return [header, ...summaries, "Use bg_logs with a task ID to inspect captured output."].join("\n");
-  }
-  const task = result.tasks[0]!;
-  const output = result.outputs[0]!.output;
-  return `${header}\n\n${outputText(task, output)}`;
 }

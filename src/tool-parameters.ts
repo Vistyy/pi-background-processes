@@ -2,7 +2,7 @@ import { Type } from "typebox";
 
 const MAX_TIMEOUT_SECONDS = 2_147_483_647 / 1_000;
 
-export const runSchema = Type.Object({
+const runTaskSchema = Type.Object({
   name: Type.String({
     description: "Short human-readable task label shown in the status line, /ps, and completion message. This is not a long description.",
     minLength: 1,
@@ -16,22 +16,18 @@ export const runSchema = Type.Object({
   })),
 });
 
+export const runSchema = Type.Object({
+  tasks: Type.Array(runTaskSchema, {
+    description: "Fixed task batch. The batch produces one completion follow-up after every task settles.",
+    minItems: 1,
+    maxItems: 8,
+  }),
+});
+
 export const statusSchema = Type.Object({
   taskId: Type.Optional(Type.String({ description: "Task ID. Omit to list all retained tasks.", minLength: 1 })),
 });
 
 export const taskIdSchema = Type.Object({
   taskId: Type.String({ description: "Background task ID returned by bg_run.", minLength: 1 }),
-});
-
-export const waitSchema = Type.Object({
-  taskIds: Type.Optional(Type.Array(Type.String({ description: "Background task ID returned by bg_run.", minLength: 1 }), {
-    description: "Tasks to wait for. Omit or pass an empty array to snapshot all tasks currently running.",
-    uniqueItems: true,
-  })),
-  timeoutSeconds: Type.Optional(Type.Number({
-    description: "Maximum time to wait in seconds. A wait timeout does not stop background tasks.",
-    minimum: 0.001,
-    maximum: MAX_TIMEOUT_SECONDS,
-  })),
 });

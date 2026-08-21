@@ -36,24 +36,22 @@ export interface RunTaskInput {
   readonly env?: NodeJS.ProcessEnv;
 }
 
-export interface WaitInput {
-  readonly taskIds?: readonly string[];
-  readonly timeoutSeconds?: number;
-  readonly signal?: AbortSignal;
-}
-
-export interface WaitResult {
+export interface RunBatchResult {
+  readonly id: string;
   readonly tasks: readonly TaskView[];
-  readonly outputs: readonly { readonly taskId: string; readonly output: OutputSnapshot }[];
-  readonly timedOut: boolean;
 }
 
-export interface CompletionNotice {
+export interface CompletionTaskNotice {
   readonly id: string;
   readonly name: string;
   readonly status: TaskStatus;
   readonly error?: string;
   readonly logsAvailable: boolean;
+}
+
+export interface CompletionNotice {
+  readonly batchId: string;
+  readonly tasks: readonly CompletionTaskNotice[];
 }
 
 export type CompletionSink = (notice: CompletionNotice) => void;
@@ -66,10 +64,18 @@ export interface BackgroundTaskRegistryOptions {
 }
 
 type TerminationReason = "user" | "shutdown" | "timeout";
-type CompletionState = "none" | "pending" | "sent" | "claimed";
+type DeliveryState = "open" | "pending" | "sent";
+
+interface BatchRecord {
+  readonly id: string;
+  readonly taskIds: string[];
+  readonly results: Map<string, CompletionTaskNotice>;
+  deliveryState: DeliveryState;
+}
 
 interface TaskRecord {
   readonly id: string;
+  readonly batchId: string;
   readonly name: string;
   readonly command: string;
   readonly cwd: string;
@@ -87,8 +93,6 @@ interface TaskRecord {
   error?: string;
   terminationReason?: TerminationReason;
   finalizing: boolean;
-  waitClaims: number;
-  completionState: CompletionState;
 }
 
 function isTerminal(status: TaskStatus): boolean {
@@ -102,15 +106,23 @@ function validateTimeout(timeoutSeconds: number | undefined): void {
   }
 }
 
+function validateTask(input: RunTaskInput): void {
+  validateTimeout(input.timeoutSeconds);
+  if (!input.name.trim()) throw new Error("Task name must not be empty.");
+  if (!input.command.trim()) throw new Error("Command must not be empty.");
+}
+
 export class BackgroundTaskRegistry {
   private readonly tasks = new Map<string, TaskRecord>();
+  private readonly batches = new Map<string, BatchRecord>();
   private readonly pendingCompletions = new Map<string, CompletionNotice>();
   private readonly cleanup = new Set<Promise<void>>();
   private readonly operations: BashOperations;
   private readonly isParentIdle: () => boolean;
   private readonly deliverCompletion: CompletionSink;
   private readonly onTasksChanged?: () => void;
-  private nextId = 1;
+  private nextTaskId = 1;
+  private nextBatchId = 1;
   private shuttingDown = false;
 
   constructor(options: BackgroundTaskRegistryOptions) {
@@ -120,42 +132,28 @@ export class BackgroundTaskRegistry {
     this.onTasksChanged = options.onTasksChanged;
   }
 
-  run(input: RunTaskInput): TaskView {
+  runBatch(inputs: readonly RunTaskInput[]): RunBatchResult {
     if (this.shuttingDown) throw new Error("Background task manager is shutting down.");
-    validateTimeout(input.timeoutSeconds);
-    if (!input.name.trim()) throw new Error("Task name must not be empty.");
-    if (!input.command.trim()) throw new Error("Command must not be empty.");
-    if (this.activeTasks().length >= MAX_ACTIVE_TASKS) {
+    if (inputs.length === 0) throw new Error("At least one background task is required.");
+    for (const input of inputs) validateTask(input);
+    if (this.activeTasks().length + inputs.length > MAX_ACTIVE_TASKS) {
       throw new Error(`At most ${MAX_ACTIVE_TASKS} background tasks may run at once.`);
     }
 
-    const id = `bg-${String(this.nextId).padStart(3, "0")}`;
-    this.nextId += 1;
-    let resolveCompletion!: (task: TaskRecord) => void;
-    const completion = new Promise<TaskRecord>((resolve) => {
-      resolveCompletion = resolve;
-    });
-    const task: TaskRecord = {
-      id,
-      name: input.name.trim(),
-      command: input.command,
-      cwd: input.cwd,
-      createdAt: Date.now(),
-      ...(input.timeoutSeconds === undefined ? {} : { timeoutSeconds: input.timeoutSeconds }),
-      ...(input.env === undefined ? {} : { env: input.env }),
-      controller: new AbortController(),
-      output: new TaskOutput(),
-      completion,
-      resolveCompletion,
-      status: "starting",
-      finalizing: false,
-      waitClaims: 0,
-      completionState: "none",
+    const batch: BatchRecord = {
+      id: `bg-batch-${String(this.nextBatchId).padStart(3, "0")}`,
+      taskIds: [],
+      results: new Map(),
+      deliveryState: "open",
     };
-    this.tasks.set(id, task);
-    void this.execute(task);
+    this.nextBatchId += 1;
+    this.batches.set(batch.id, batch);
+
+    const records = inputs.map((input) => this.createTask(input, batch.id));
+    batch.taskIds.push(...records.map((task) => task.id));
+    for (const task of records) void this.execute(task);
     this.notifyTasksChanged();
-    return this.view(task);
+    return { id: batch.id, tasks: records.map((task) => this.view(task)) };
   }
 
   list(): readonly TaskView[] {
@@ -174,110 +172,18 @@ export class BackgroundTaskRegistry {
 
   flushCompletions(): void {
     if (this.shuttingDown) return;
-    for (const notice of this.pendingCompletions.values()) this.deliver(notice);
+    for (const notice of [...this.pendingCompletions.values()]) this.deliver(notice);
     this.prune();
   }
 
   async kill(taskId: string, signal?: AbortSignal): Promise<TaskView> {
     const task = this.requireTask(taskId);
-    if (isTerminal(task.status)) {
-      this.claimCompletion(task);
-      return this.view(task);
-    }
+    if (isTerminal(task.status)) return this.view(task);
 
-    task.waitClaims += 1;
-    let claimed = false;
-    try {
-      this.requestTermination(task, "user");
-      const completed = await this.waitForKill(task, signal);
-      this.claimCompletion(completed);
-      claimed = true;
-      return this.view(completed);
-    } finally {
-      task.waitClaims = Math.max(0, task.waitClaims - 1);
-      if (!claimed) {
-        if (isTerminal(task.status)) this.notifyIfEligible(task);
-        else void task.completion.then((completed) => this.notifyIfEligible(completed));
-      }
-      this.prune();
-    }
-  }
-
-  async wait(input: WaitInput): Promise<WaitResult> {
-    validateTimeout(input.timeoutSeconds);
-    const requestedIds = [...new Set(input.taskIds?.filter(Boolean) ?? [])];
-    const selected = requestedIds.length > 0
-      ? requestedIds.map((id) => this.requireTask(id))
-      : this.activeTasks();
-
-    if (selected.length === 0) return { tasks: [], outputs: [], timedOut: false };
-
-    const priorStates = new Map(selected.map((task) => [task.id, task.completionState]));
-    for (const task of selected) {
-      task.waitClaims += 1;
-      if (task.completionState === "pending") {
-        this.pendingCompletions.delete(task.id);
-        task.completionState = "none";
-      }
-    }
-    const pending = selected.filter((task) => !isTerminal(task.status));
-
-    let timedOut = false;
-    let cancelled = false;
-    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
-    let abortHandler: (() => void) | undefined;
-    try {
-      if (pending.length > 0) {
-        const completions = Promise.all(pending.map((task) => task.completion)).then(() => "completed" as const);
-        const outcomes: Array<Promise<"completed" | "timed_out" | "aborted">> = [completions];
-        if (input.timeoutSeconds !== undefined) {
-          outcomes.push(new Promise((resolve) => {
-            timeoutHandle = setTimeout(() => resolve("timed_out"), input.timeoutSeconds! * 1_000);
-          }));
-        }
-        if (input.signal) {
-          outcomes.push(new Promise((resolve) => {
-            abortHandler = () => resolve("aborted");
-            if (input.signal!.aborted) abortHandler();
-            else input.signal!.addEventListener("abort", abortHandler, { once: true });
-          }));
-        }
-        const outcome = await Promise.race(outcomes);
-        if (outcome === "aborted") {
-          cancelled = true;
-          throw new Error("Background wait was cancelled. Tasks continue running.");
-        }
-        timedOut = outcome === "timed_out";
-      }
-
-      for (const task of selected) {
-        if (isTerminal(task.status)) this.claimCompletion(task);
-      }
-      return {
-        tasks: selected.map((task) => this.view(task)),
-        outputs: selected.map((task) => ({
-          taskId: task.id,
-          output: task.output.snapshot({ persistIfTruncated: true }),
-        })),
-        timedOut,
-      };
-    } finally {
-      if (timeoutHandle) clearTimeout(timeoutHandle);
-      if (input.signal && abortHandler) input.signal.removeEventListener("abort", abortHandler);
-      for (const task of selected) task.waitClaims = Math.max(0, task.waitClaims - 1);
-      if (cancelled) {
-        for (const task of selected) {
-          const prior = priorStates.get(task.id)!;
-          if (prior === "pending") {
-            if (task.completionState !== "claimed" && task.completionState !== "sent") {
-              this.queueCompletion(task, true);
-            }
-          } else if (prior === "claimed" || prior === "sent") task.completionState = prior;
-          else this.notifyIfEligible(task);
-        }
-      }
-      this.prune();
-    }
+    this.requestTermination(task, "user");
+    const completed = await this.waitForKill(task, signal);
+    this.prune();
+    return this.view(completed);
   }
 
   async shutdown(): Promise<void> {
@@ -293,8 +199,37 @@ export class BackgroundTaskRegistry {
     ]);
     await Promise.allSettled([...this.tasks.values()].map((task) => task.output.dispose()));
     await Promise.allSettled([...this.cleanup]);
+    this.pendingCompletions.clear();
+    this.batches.clear();
     this.tasks.clear();
     this.notifyTasksChanged();
+  }
+
+  private createTask(input: RunTaskInput, batchId: string): TaskRecord {
+    const id = `bg-${String(this.nextTaskId).padStart(3, "0")}`;
+    this.nextTaskId += 1;
+    let resolveCompletion!: (task: TaskRecord) => void;
+    const completion = new Promise<TaskRecord>((resolve) => {
+      resolveCompletion = resolve;
+    });
+    const task: TaskRecord = {
+      id,
+      batchId,
+      name: input.name.trim(),
+      command: input.command,
+      cwd: input.cwd,
+      createdAt: Date.now(),
+      ...(input.timeoutSeconds === undefined ? {} : { timeoutSeconds: input.timeoutSeconds }),
+      ...(input.env === undefined ? {} : { env: input.env }),
+      controller: new AbortController(),
+      output: new TaskOutput(),
+      completion,
+      resolveCompletion,
+      status: "starting",
+      finalizing: false,
+    };
+    this.tasks.set(id, task);
+    return task;
   }
 
   private async execute(task: TaskRecord): Promise<void> {
@@ -321,9 +256,8 @@ export class BackgroundTaskRegistry {
           : `Command exited with code ${result.exitCode}.`;
       }
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
       nextStatus = "failed";
-      nextError = message;
+      nextError = error instanceof Error ? error.message : String(error);
     } finally {
       if (timeoutHandle) clearTimeout(timeoutHandle);
       task.finalizing = true;
@@ -343,7 +277,7 @@ export class BackgroundTaskRegistry {
       task.completedAt = Date.now();
       this.notifyTasksChanged();
       task.resolveCompletion(task);
-      this.notifyIfEligible(task);
+      this.notifyBatchIfComplete(task);
       this.prune();
     }
   }
@@ -377,51 +311,43 @@ export class BackgroundTaskRegistry {
     task.controller.abort();
   }
 
-  private claimCompletion(task: TaskRecord): void {
-    this.pendingCompletions.delete(task.id);
-    if (task.completionState !== "sent") task.completionState = "claimed";
-  }
-
-  private notifyIfEligible(task: TaskRecord): void {
-    if (
-      this.shuttingDown
-      || !isTerminal(task.status)
-      || task.waitClaims > 0
-      || task.completionState === "sent"
-      || task.completionState === "claimed"
-    ) return;
-    if (!this.isParentIdle()) {
-      this.queueCompletion(task, true);
-      return;
-    }
-    this.deliver(this.notice(task, true));
-  }
-
-  private queueCompletion(task: TaskRecord, logsAvailable: boolean): void {
-    task.completionState = "pending";
-    this.pendingCompletions.set(task.id, this.notice(task, logsAvailable));
-  }
-
-  private notice(task: TaskRecord, logsAvailable: boolean): CompletionNotice {
-    return {
+  private notifyBatchIfComplete(task: TaskRecord): void {
+    const batch = this.batches.get(task.batchId);
+    if (!batch || batch.deliveryState === "sent" || this.shuttingDown) return;
+    batch.results.set(task.id, {
       id: task.id,
       name: task.name,
       status: task.status,
       ...(task.error === undefined ? {} : { error: task.error }),
-      logsAvailable,
+      logsAvailable: true,
+    });
+    if (batch.results.size !== batch.taskIds.length) return;
+    const notice = this.notice(batch);
+    if (!this.isParentIdle()) {
+      batch.deliveryState = "pending";
+      this.pendingCompletions.set(batch.id, notice);
+      return;
+    }
+    this.deliver(notice);
+  }
+
+  private notice(batch: BatchRecord): CompletionNotice {
+    return {
+      batchId: batch.id,
+      tasks: batch.taskIds.map((id) => batch.results.get(id)!),
     };
   }
 
   private deliver(notice: CompletionNotice): void {
     try {
       this.deliverCompletion(notice);
-      this.pendingCompletions.delete(notice.id);
-      const task = this.tasks.get(notice.id);
-      if (task) task.completionState = "sent";
+      this.pendingCompletions.delete(notice.batchId);
+      const batch = this.batches.get(notice.batchId);
+      if (batch) batch.deliveryState = "sent";
     } catch {
-      this.pendingCompletions.set(notice.id, notice);
-      const task = this.tasks.get(notice.id);
-      if (task) task.completionState = "pending";
+      this.pendingCompletions.set(notice.batchId, notice);
+      const batch = this.batches.get(notice.batchId);
+      if (batch) batch.deliveryState = "pending";
     }
   }
 
@@ -461,14 +387,22 @@ export class BackgroundTaskRegistry {
 
   private prune(): void {
     const terminal = [...this.tasks.values()]
-      .filter((task) => isTerminal(task.status) && task.waitClaims === 0)
+      .filter((task) => isTerminal(task.status))
       .sort((left, right) => (left.completedAt ?? 0) - (right.completedAt ?? 0));
     const excess = Math.max(0, terminal.length - MAX_RETAINED_TASKS);
     for (const task of terminal.slice(0, excess)) {
       this.tasks.delete(task.id);
-      const pending = this.pendingCompletions.get(task.id);
-      if (pending) this.pendingCompletions.set(task.id, { ...pending, logsAvailable: false });
+      const batch = this.batches.get(task.batchId);
+      const member = batch?.results.get(task.id);
+      if (batch && member) batch.results.set(task.id, { ...member, logsAvailable: false });
+      const pending = batch && this.pendingCompletions.get(batch.id);
+      if (pending) this.pendingCompletions.set(batch.id, this.notice(batch));
       this.scheduleCleanup(task.output.dispose());
+    }
+    for (const [id, batch] of this.batches) {
+      if (batch.deliveryState === "sent" && batch.taskIds.every((taskId) => !this.tasks.has(taskId))) {
+        this.batches.delete(id);
+      }
     }
   }
 
